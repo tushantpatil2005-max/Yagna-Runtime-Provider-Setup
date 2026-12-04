@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""
+Yagna Custom ExeUnit Provider Setup Utility.
+
+Automates the end-to-end provider configuration workflow:
+1. Builds the Rust workspace (`cargo build --workspace`).
+2. Writes the ExeUnit descriptor JSON with resolved `supervisor-path` and `runtime-path`.
+3. Exports or persists `EXE_UNIT_PATH` pointing to the descriptor file.
+4. Updates the `ya-provider` preset with custom ExeUnit and pricing parameters.
+
+Uses only the Python 3 standard library. Works on Windows, Linux, and macOS.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence
+
+
+DEFAULT_EXE_UNIT_NAME = "compute"
+DEFAULT_RUNTIME_BINARY = "ya-runtime-compute"
+DEFAULT_RUNTIME_VERSION = "0.1.0"
+DEFAULT_DESCRIPTOR_NAME = "ya-runtime-compute.json"
+DEFAULT_SUPERVISOR_PATH = "C:\\Program Files\\golem\\exe-unit.exe"
+DEFAULT_DESCRIPTION = "Custom execution runtime for Yagna provider nodes"
+DEFAULT_PRESET_NAME = "default"
+DEFAULT_PRICE_DURATION = "0.0001"
+DEFAULT_PRICE_CPU = "0.0001"
+DEFAULT_PRICE_INIT = "0.0000000000000001"
+DEFAULT_RELEASE_BUILD = False
+
+
+def is_windows() -> bool:
+    return platform.system().lower() == "windows"
+
+
+def exe_suffix() -> str:
+    return ".exe" if is_windows() else ""
+
+
+def default_provider_binary() -> str:
+    return f"ya-provider{exe_suffix()}"
+
+
+def resolve_supervisor_path(explicit_path: Optional[str]) -> Path:
+    if explicit_path:
+        return Path(explicit_path).expanduser().resolve()
+
+    configured = Path(DEFAULT_SUPERVISOR_PATH)
+    if configured.is_file():
+        return configured.resolve()
+
+    which_hit = shutil.which(f"exe-unit{exe_suffix()}")
+    if which_hit:
+        return Path(which_hit).resolve()
+
+    return configured
+
+
+def resolve_runtime_path(
+    workspace_dir: Path,
+    runtime_binary: str,
+    release: bool,
+    explicit_runtime_path: Optional[str],
+) -> Path:
+    if explicit_runtime_path:
+        return Path(explicit_runtime_path).expanduser().resolve()
+
+    profile = "release" if release else "debug"
+    suffix = exe_suffix()
+    binary_name = runtime_binary if runtime_binary.endswith(suffix) else f"{runtime_binary}{suffix}"
+    return (workspace_dir / "target" / profile / binary_name).resolve()
+
+
+def run_command(
+    cmd: Sequence[str],
+    cwd: Optional[Path] = None,
+    env: Optional[Dict[str, str]] = None,
+    dry_run: bool = False,
+) -> int:
+    printable = " ".join(f'"{part}"' if " " in part else part for part in cmd)
+    print(f"$ {printable}")
+    if dry_run:
+        return 0
+
+    try:
+        completed = subprocess.run(
+            list(cmd),
+            cwd=str(cwd) if cwd else None,
+            env=env,
+            check=False,
+        )
+        return completed.returncode
+    except FileNotFoundError:
+        print(f"Error: executable not found: {cmd[0]}", file=sys.stderr)
+        return 127
+
+
+def build_workspace(workspace_dir: Path, release: bool, dry_run: bool) -> None:
+    cmd = ["cargo", "build", "--workspace"]
+    if release:
+        cmd.append("--release")
+
+    print("\n[1/4] Building Rust workspace")
+    rc = run_command(cmd, cwd=workspace_dir, dry_run=dry_run)
+    if rc != 0:
+        raise RuntimeError(f"cargo build failed with exit code {rc}")
+
+
+def build_descriptor_payload(
+    exe_unit_name: str,
+    version: str,
+    supervisor_path: Path,
+    runtime_path: Path,
+    description: str,
+    extra_args: Optional[List[str]] = None,
+) -> List[Dict[str, object]]:
+    entry: Dict[str, object] = {
+        "name": exe_unit_name,
+        "version": version,
+        "supervisor-path": str(supervisor_path),
+        "runtime-path": str(runtime_path),
+        "description": description,
+    }
+    if extra_args:
+        entry["extra-args"] = extra_args
+    return [entry]
+
+
+def write_descriptor(
+    descriptor_path: Path,
+    payload: List[Dict[str, object]],
+    dry_run: bool,
+) -> None:
+    print("\n[2/4] Writing ExeUnit descriptor JSON")
+    formatted = json.dumps(payload, indent=2) + "\n"
+    print(f"Target file: {descriptor_path}")
+
+    if dry_run:
+        print(formatted)
+        return
+
+    descriptor_path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor_path.write_text(formatted, encoding="utf-8")
+    print("Descriptor written successfully.")
+
+
+def configure_env_variable(
+    descriptor_path: Path,
+    persist_env: bool,
+    dry_run: bool,
+) -> Dict[str, str]:
+    print("\n[3/4] Configuring EXE_UNIT_PATH")
+    descriptor_str = str(descriptor_path.resolve())
+    env = os.environ.copy()
+    env["EXE_UNIT_PATH"] = descriptor_str
+    print(f"EXE_UNIT_PATH={descriptor_str}")
+
+    if persist_env:
+        if is_windows():
+            rc = run_command(["setx", "EXE_UNIT_PATH", descriptor_str], dry_run=dry_run)
+            if rc != 0:
+                print(
+                    "Warning: setx returned a non-zero exit code; set EXE_UNIT_PATH manually.",
+                    file=sys.stderr,
+                )
+        else:
+            profile_path = Path.home() / ".profile"
+            export_line = f'export EXE_UNIT_PATH="{descriptor_str}"\n'
+            if dry_run:
+                print(f"Would append to {profile_path}: {export_line.strip()}")
+            else:
+                existing = profile_path.read_text(encoding="utf-8") if profile_path.exists() else ""
+                lines = [
+                    line
+                    for line in existing.splitlines(keepends=True)
+                    if not line.strip().startswith("export EXE_UNIT_PATH=")
+                ]
+                lines.append(export_line)
+                profile_path.write_text("".join(lines), encoding="utf-8")
+                print(f"Updated {profile_path} with EXE_UNIT_PATH.")
+    else:
+        if is_windows():
+            print(f'PowerShell: $env:EXE_UNIT_PATH = "{descriptor_str}"')
+            print(f"CMD:        set EXE_UNIT_PATH={descriptor_str}")
+        else:
+            print(f'Shell:      export EXE_UNIT_PATH="{descriptor_str}"')
+
+    return env
+
+
+def update_provider_preset(
+    provider_bin: str,
+    preset_name: str,
+    exe_unit_name: str,
+    price_duration: str,
+    price_cpu: str,
+    price_init: str,
+    env: Dict[str, str],
+    dry_run: bool,
+) -> None:
+    print("\n[4/4] Updating ya-provider preset")
+    cmd = [
+        provider_bin,
+        "preset",
+        "update",
+        "--name",
+        preset_name,
+        "--no-interactive",
+        "--exe-unit",
+        exe_unit_name,
+        "--price",
+        f"Duration={price_duration}",
+        f"CPU={price_cpu}",
+        f"Init price={price_init}",
+    ]
+    rc = run_command(cmd, env=env, dry_run=dry_run)
+    if rc != 0:
+        raise RuntimeError(
+            f"{provider_bin} preset update failed with exit code {rc}. "
+            "Ensure ya-provider has initialized its default preset at least once."
+        )
+
+
+def verify_setup(
+    descriptor_path: Path,
+    provider_bin: str,
+    env: Dict[str, str],
+    dry_run: bool,
+) -> None:
+    print("\n[Verify] Checking descriptor and provider presets")
+    if not dry_run:
+        if not descriptor_path.is_file():
+            raise RuntimeError(f"Descriptor file missing: {descriptor_path}")
+        data = json.loads(descriptor_path.read_text(encoding="utf-8"))
+        if not isinstance(data, list) or not data:
+            raise RuntimeError("Descriptor JSON must contain a non-empty array.")
+        first = data[0]
+        for required_key in ("name", "supervisor-path", "runtime-path"):
+            if required_key not in first or not first[required_key]:
+                raise RuntimeError(f"Descriptor missing required key: {required_key}")
+        print(f"Descriptor validated: {descriptor_path}")
+
+    run_command([provider_bin, "exe-unit", "list"], env=env, dry_run=dry_run)
+    run_command([provider_bin, "preset", "list"], env=env, dry_run=dry_run)
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Build runtime workspace, create ExeUnit descriptor, set EXE_UNIT_PATH, and update ya-provider preset."
+    )
+    parser.add_argument("--workspace", default=".", help="Path to the Cargo workspace directory.")
+    parser.add_argument("--release", action="store_true", default=DEFAULT_RELEASE_BUILD, help="Build with --release.")
+    parser.add_argument("--skip-build", action="store_true", help="Skip cargo build --workspace.")
+    parser.add_argument("--exe-unit", default=DEFAULT_EXE_UNIT_NAME, help="ExeUnit identifier name.")
+    parser.add_argument("--runtime-bin", default=DEFAULT_RUNTIME_BINARY, help="Built runtime executable name.")
+    parser.add_argument("--runtime-path", default=None, help="Explicit path to runtime binary.")
+    parser.add_argument("--runtime-version", default=DEFAULT_RUNTIME_VERSION, help="ExeUnit version string.")
+    parser.add_argument("--supervisor-path", default=None, help="Explicit path to exe-unit supervisor binary.")
+    parser.add_argument("--descriptor", default=None, help="Output path for descriptor JSON.")
+    parser.add_argument("--description", default=DEFAULT_DESCRIPTION, help="Descriptor description string.")
+    parser.add_argument("--extra-arg", action="append", default=[], help="Extra argument forwarded to runtime.")
+    parser.add_argument("--provider-bin", default=default_provider_binary(), help="ya-provider binary name or path.")
+    parser.add_argument("--preset-name", default=DEFAULT_PRESET_NAME, help="Provider preset name.")
+    parser.add_argument("--price-duration", default=DEFAULT_PRICE_DURATION, help="Duration price.")
+    parser.add_argument("--price-cpu", default=DEFAULT_PRICE_CPU, help="CPU price.")
+    parser.add_argument("--price-init", default=DEFAULT_PRICE_INIT, help="Initial activity price.")
+    parser.add_argument("--persist-env", action="store_true", help="Persist EXE_UNIT_PATH to user environment.")
+    parser.add_argument("--verify", action="store_true", help="Validate descriptor and list presets.")
+    parser.add_argument("--dry-run", action="store_true", help="Preview commands and JSON without changes.")
+    return parser.parse_args(argv)
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_args(argv)
+    workspace_dir = Path(args.workspace).expanduser().resolve()
+
+    descriptor_path = (
+        Path(args.descriptor).expanduser().resolve()
+        if args.descriptor
+        else (workspace_dir / DEFAULT_DESCRIPTOR_NAME).resolve()
+    )
+
+    supervisor_path = resolve_supervisor_path(args.supervisor_path)
+    runtime_path = resolve_runtime_path(
+        workspace_dir=workspace_dir,
+        runtime_binary=args.runtime_bin,
+        release=args.release,
+        explicit_runtime_path=args.runtime_path,
+    )
+
+    try:
+        if not args.skip_build:
+            build_workspace(workspace_dir, release=args.release, dry_run=args.dry_run)
+
+        payload = build_descriptor_payload(
+            exe_unit_name=args.exe_unit,
+            version=args.runtime_version,
+            supervisor_path=supervisor_path,
+            runtime_path=runtime_path,
+            description=args.description,
+            extra_args=args.extra_arg or None,
+        )
+        write_descriptor(descriptor_path, payload, dry_run=args.dry_run)
+
+        env = configure_env_variable(
+            descriptor_path=descriptor_path,
+            persist_env=args.persist_env,
+            dry_run=args.dry_run,
+        )
+
+        update_provider_preset(
+            provider_bin=args.provider_bin,
+            preset_name=args.preset_name,
+            exe_unit_name=args.exe_unit,
+            price_duration=args.price_duration,
+            price_cpu=args.price_cpu,
+            price_init=args.price_init,
+            env=env,
+            dry_run=args.dry_run,
+        )
+
+        if args.verify:
+            verify_setup(
+                descriptor_path=descriptor_path,
+                provider_bin=args.provider_bin,
+                env=env,
+                dry_run=args.dry_run,
+            )
+
+        print("\nProvider setup completed.")
+        return 0
+    except RuntimeError as exc:
+        print(f"\nSetup failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
